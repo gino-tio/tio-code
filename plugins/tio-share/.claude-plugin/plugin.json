@@ -1,0 +1,1 @@
+{"author":{"name":"TOOLUTION"},"description":"Share a Claude Code session to Tio-bot with /tio-share {name}: publishes just that session (nothing is uploaded or advertised before you share), keeps it fresh while you work, and starts the tio-code bridge in scoped mode so the session can be driven from your phone.","name":"tio-share","version":"0.1.0"}
