@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Tio-code bridge: runs on the member's Windows PC and lets Tio-bot drive this machine's
-// Claude Code sessions (see README.md). It dials OUT to the Hub over WSS (no inbound
+// Claude Code sessions (docs/TIO_CODE.md). It dials OUT to the Hub over WSS (no inbound
 // ports), registers the PC, advertises the projects it finds under ~/.claude/projects,
 // and spawns the Claude ACP adapter per session in the project folder.
 //
@@ -27,12 +27,24 @@
 //   HUB_APP       the code-host app id from the Hub's app registry (static profiles)
 //   HUB_KEY       the app's API key, or HUB_KEY_FILE (default ~/.tio-hub/<app>-key)
 //   TIO_CODE_NAME host name shown in Tio-bot (default: the machine's hostname)
+//   TIO_HOST_TOOLS=1
+//                 opt-in host-tools capability (default OFF): the Hub may send
+//                 host_read_file / host_write_file / host_run_command /
+//                 host_kill frames, executed locally ONLY inside the roots
+//                 below. Without this exact opt-in the capability is not
+//                 advertised and every host-tool frame is refused. Never
+//                 enabled in --scoped (Tio-share) mode.
+//   TIO_HOST_ROOTS comma-separated allowed root folders for host tools, e.g.
+//                 TIO_HOST_ROOTS=/workspaces/projects/open-edge-orso
+//                 Each must exist and be a directory; paths are realpath'd
+//                 and anything resolving outside every root (including via
+//                 symlink) is refused. No valid root = no capability.
 //
 // Key resolution for serve, first hit wins: HUB_KEY (+HUB_APP) → HUB_APP's key file →
 // the dynamic host key saved by `tio-code login` (~/.tio-hub/host-key, or HUB_KEY_FILE
 // when set). A dynamic key needs no HUB_APP: the key itself identifies this host.
 //   ACP_ADAPTER   adapter command (default pins the version the Hub itself uses,
-//                 the Hub's own default adapter version — an unpinned npx
+//                 src/agents.ts DEFAULT_AGENT_VERSIONS.claudeAcp — an unpinned npx
 //                 would silently drift to whatever "latest" is on first run)
 //
 // LLM config: the bridge spawns the adapter with the PC's own environment, so
@@ -48,10 +60,11 @@
 // means "unknown" — registration never fails over it.
 import { spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, hostname, platform } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
+import { fileURLToPath } from 'node:url';
 
 const log = (msg) => process.stderr.write(`[${new Date().toISOString()}] [tio-code] ${msg}\n`);
 const APPROVAL_TIMEOUT_MS = 120_000;
@@ -65,7 +78,7 @@ const SCAN_TTL_MS = 15_000;
 const SCAN_HEAD_BYTES = 64 * 1024; // cwd / gitBranch live in a session file's first records
 
 const DEFAULT_ADAPTER = 'npx -y @agentclientprotocol/claude-agent-acp@0.99.0';
-const VERSION = '0.2.5';
+const VERSION = '0.2.6'; // 0.2.6: opt-in host-tools capability (TIO_HOST_TOOLS / TIO_HOST_ROOTS)
 
 // ---- Tio-share scoped mode -------------------------------------------------
 // The share list is the plugin's side of the contract: /tio-share appends one
@@ -318,6 +331,473 @@ function toolContent(content) {
     if (t.truncated) out.truncated = true;
   }
   return out;
+}
+
+// ---- Host tools (0.2.6, opt-in) -------------------------------------------
+// Project-bound host control: when the owner starts the bridge with
+// TIO_HOST_TOOLS=1 and TIO_HOST_ROOTS=<comma-separated folders>, the register
+// frame advertises capabilities ['sessions','host-tools'] plus hostRoots
+// (realpath'd), and the Hub may send host-tool frames down the relay socket:
+//
+//   { type:'host_read_file',  id, path, root?, maxBytes?, encoding? }
+//   { type:'host_write_file', id, path, content, root?, encoding?,
+//     createDirs?, append? }
+//   { type:'host_run_command', id, command | argv, cwd?, root?, timeoutMs?,
+//     env?, stdin? }
+//   { type:'host_kill', id, targetId? }   // no targetId = kill all running
+//
+// Every frame is answered with exactly one result frame (the original
+// host_run_command frame also gets its own result when killed/timed out):
+//
+//   { type:'host-tool-result', id, tool, ok:true,  durationMs, ...fields }
+//   { type:'host-tool-result', id, tool, ok:false, durationMs,
+//     error:{ code, message } }
+//
+// `id` is echoed verbatim (string/number; null when absent). Relative
+// path/cwd resolve against `root` when given (it must itself be inside an
+// advertised root) else the first root. Approval policy (trusted vs
+// run-approved, editors approving, audit) is Hub-side; the bridge is the
+// enforcement point for scope: every path is realpath-checked inside a root
+// (symlink escapes refused), cwd must be inside a root, child env is stripped
+// of bridge secrets, and output is capped head+tail. Default OFF: no env, no
+// capability, frames refused with code 'host-tools-disabled'. Scoped
+// (Tio-share) mode never enables host tools.
+
+export const HOST_TOOL_TYPES = new Set(['host_read_file', 'host_write_file', 'host_run_command', 'host_kill']);
+const HOST_OUTPUT_CAP_BYTES = 20 * 1024; // per stream and combined, head+tail
+const HOST_READ_DEFAULT_BYTES = 20 * 1024;
+const HOST_READ_MAX_BYTES = 1024 * 1024;
+const HOST_WRITE_MAX_BYTES = 1024 * 1024;
+const HOST_STDIN_MAX_BYTES = 64 * 1024;
+const HOST_RUN_DEFAULT_TIMEOUT_MS = 120_000;
+const HOST_RUN_MIN_TIMEOUT_MS = 1_000;
+const HOST_RUN_MAX_TIMEOUT_MS = 600_000;
+const HOST_RUN_MAX_CONCURRENT = 4;
+const HOST_KILL_GRACE_MS = 3_000;
+
+export class HostToolError extends Error {
+  constructor(code, message) {
+    super(message);
+    this.code = code;
+  }
+}
+
+const expandHome = (p) => (p === '~' ? homedir() : p.startsWith('~/') || p.startsWith('~\\') ? join(homedir(), p.slice(2)) : p);
+
+/**
+ * Parses the opt-in env. Enabled only when TIO_HOST_TOOLS is exactly '1'
+ * (or 'true') AND at least one TIO_HOST_ROOTS entry resolves to an existing
+ * directory. Roots are returned realpath'd (the advertised form), deduped;
+ * invalid entries are reported, never silently widened.
+ */
+export function parseHostToolsEnv(env = process.env, { scoped = false } = {}) {
+  const rawRoots = String(env.TIO_HOST_ROOTS ?? '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const optedIn = ['1', 'true'].includes(String(env.TIO_HOST_TOOLS ?? '').trim().toLowerCase());
+  const roots = [];
+  const invalidRoots = [];
+  for (const raw of rawRoots) {
+    try {
+      const real = realpathSync(resolve(expandHome(raw)));
+      if (!statSync(real).isDirectory()) throw new Error('not a directory');
+      if (!roots.includes(real)) roots.push(real);
+    } catch (err) {
+      invalidRoots.push({ path: raw, error: err.message });
+    }
+  }
+  const enabled = optedIn && !scoped && roots.length > 0;
+  return { optedIn, scoped, enabled, roots: enabled ? roots : [], configuredRoots: roots, invalidRoots };
+}
+
+const pathInside = (root, p) => {
+  const norm = (x) => (process.platform === 'win32' ? x.toLowerCase() : x);
+  const r = norm(root.endsWith(sep) ? root : root + sep);
+  return norm(p) === norm(root) || norm(p).startsWith(r);
+};
+
+/**
+ * Resolves `requested` (absolute, or relative to `base`) and proves the
+ * result is inside one of `roots`, symlink-aware: the nearest existing
+ * ancestor is realpath'd (a broken symlink ancestor is refused, not
+ * followed blindly) and the non-existing remainder is appended under it.
+ * Returns { path, root } with path in realpath form; throws HostToolError
+ * 'outside-root' / 'invalid-frame'. Note the inherent TOCTOU window between
+ * this check and the subsequent open — bounded by the root being the
+ * owner's own project folder, and documented for the Hub side.
+ */
+export function resolveInsideRoots(roots, requested, base) {
+  if (typeof requested !== 'string' || !requested || requested.includes('\0')) {
+    throw new HostToolError('invalid-frame', 'path must be a non-empty string');
+  }
+  const candidate = isAbsolute(requested) ? resolve(requested) : resolve(base ?? roots[0], requested);
+  let ancestor = candidate;
+  for (;;) {
+    let st = null;
+    try {
+      st = lstatSync(ancestor);
+    } catch {
+      st = null; // does not exist (yet): walk up
+    }
+    if (st) {
+      let realAncestor;
+      try {
+        realAncestor = realpathSync(ancestor);
+      } catch {
+        throw new HostToolError('outside-root', `path resolves through a broken symlink: ${requested}`);
+      }
+      const root = roots.find((r) => pathInside(r, realAncestor));
+      if (!root) throw new HostToolError('outside-root', `path is outside every host root: ${requested}`);
+      const rest = relative(ancestor, candidate);
+      const finalPath = rest ? join(realAncestor, rest) : realAncestor;
+      if (!pathInside(root, finalPath)) throw new HostToolError('outside-root', `path is outside every host root: ${requested}`);
+      return { path: finalPath, root };
+    }
+    const parent = dirname(ancestor);
+    if (parent === ancestor) throw new HostToolError('outside-root', `path is outside every host root: ${requested}`);
+    ancestor = parent;
+  }
+}
+
+// Host-tool children get an ALLOWLIST environment only: no bridge, cloud,
+// GitHub, npm or other credentials can leak via `env`. Proxy variables are
+// kept with embedded credentials stripped.
+const HOST_ENV_ALLOW = new Set([
+  'PATH','HOME','USER','LOGNAME','SHELL','LANG','TERM','TMPDIR','TEMP','TMP','TZ',
+  'SystemRoot','WINDIR','ComSpec','PATHEXT','USERPROFILE','APPDATA','LOCALAPPDATA',
+  'NUMBER_OF_PROCESSORS','PROCESSOR_ARCHITECTURE','OS',
+]);
+const HOST_ENV_PROXY_KEYS = new Set(['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'FTP_PROXY', 'http_proxy', 'https_proxy', 'all_proxy', 'ftp_proxy','NO_PROXY','no_proxy']);
+
+export function stripHostEnv(env = {}, extra = {}) {
+  const out = {};
+  const put = (k, v) => {
+    if (typeof v !== 'string') return;
+    if (HOST_ENV_PROXY_KEYS.has(k)) {
+      try { const u = new URL(v); u.username=''; u.password=''; out[k]=u.toString(); }
+      catch { if (!v.includes('@')) out[k]=v; }
+      return;
+    }
+    if (HOST_ENV_ALLOW.has(k) || k.startsWith('LC_')) out[k]=v;
+  };
+  for (const [k, v] of Object.entries(env)) put(k, v);
+  for (const [k, v] of Object.entries(extra ?? {})) put(k, v);
+  return out;
+}
+
+/**
+ * Bounded head+tail capture: retains at most capBytes no matter how much a
+ * command prints, counts the true total, and renders head + marker + tail
+ * within the cap when truncated. Exact reconstruction when total <= cap.
+ */
+export class HeadTailCapture {
+  constructor(capBytes = HOST_OUTPUT_CAP_BYTES) {
+    this.cap = capBytes;
+    this.half = Math.max(0, Math.floor(capBytes / 2)); // retained per side; marker room is trimmed at render
+    this.head = Buffer.alloc(0);
+    this.tail = Buffer.alloc(0);
+    this.total = 0;
+  }
+  push(chunk) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    this.total += buf.length;
+    if (this.head.length < this.half) this.head = Buffer.concat([this.head, buf]).subarray(0, this.half);
+    this.tail = Buffer.concat([this.tail, buf]).subarray(-this.half || undefined);
+    if (this.half === 0) this.tail = Buffer.alloc(0);
+  }
+  get truncated() {
+    return this.total > this.cap;
+  }
+  buffer() {
+    if (!this.truncated) {
+      if (this.total <= this.half) return this.head.subarray(0, this.total);
+      // head covers [0,half), tail covers [total-half,total): splice the overlap out.
+      return Buffer.concat([this.head, this.tail.subarray(this.half - (this.total - this.half))]);
+    }
+    const side = Math.max(0, Math.floor((this.cap - 80) / 2)); // marker fits in the reserved 80
+    const head = this.head.subarray(0, side);
+    const tail = side ? this.tail.subarray(-side) : Buffer.alloc(0);
+    const marker = Buffer.from(`\n…[truncated ${this.total - head.length - tail.length} of ${this.total} bytes]…\n`);
+    return Buffer.concat([head, marker, tail]);
+  }
+  text() {
+    return this.buffer().toString('utf8');
+  }
+}
+
+const clampInt = (v, fallback, min, max) => {
+  const n = Number(v);
+  return Number.isFinite(n) ? Math.min(max, Math.max(min, Math.round(n))) : fallback;
+};
+
+
+/** H1: a verbatim shell can read outside roots (cat /etc/passwd, ../secret).
+ * Reject shell operators/substitution, paths outside effective roots, ..,
+ * home refs, inline interpreters and env dumpers before spawn. */
+export function validateHostCommand(frame, roots) {
+  const deny = (m) => { throw new HostToolError('command-refused', m); };
+  const text = typeof frame.command === 'string' ? frame.command : (frame.argv ?? []).join(' ');
+  if (/[;|<>`\n\r]/.test(text) || text.includes('$(') || text.includes('${') || /(^|\s)&(&|\s|$)/.test(text)) deny('shell operators/substitution are not allowed in host commands');
+  const tokens = text.match(/"[^"]*"|'[^']*'|\S+/g)?.map(t=>t.replace(/^['"]|['"]$/g,'')) ?? [];
+  const prog = (tokens[0] ?? '').split(/[\\/]/).pop().toLowerCase();
+  if (['env','printenv','set','export','sudo','su','sh','bash','zsh','fish','cmd','powershell','pwsh'].includes(prog)) deny(`command not allowed: ${prog}`);
+  if (['python','python3','node','ruby','perl','php'].includes(prog) && tokens.some(t=>['-c','-e','--eval'].includes(t))) deny('inline interpreter code is not allowed');
+  for (const t of tokens.slice(1)) {
+    if (t === '~' || t.startsWith('~/') || t.split(/[\\/]/).includes('..')) deny(`path outside roots: ${t}`);
+    const m = t.match(/(\/[A-Za-z0-9._~+\/-]+)/);
+    if (m && !roots.some(r => m[1] === r || m[1].startsWith(r.endsWith('/') ? r : r + '/'))) deny(`absolute path outside roots: ${m[1]}`);
+  }
+}
+
+export class HostTools {
+  constructor({ env = process.env, scoped = false } = {}) {
+    this.env = env;
+    this.scoped = scoped;
+    this.running = new Map(); // frame id -> { proc, kill(reason) }
+    const cfg = parseHostToolsEnv(env, { scoped });
+    if (cfg.enabled) log(`host tools ENABLED, roots: ${cfg.roots.join(', ')}`);
+    else if (cfg.optedIn && scoped) log('host tools requested via env but ignored in scoped mode');
+    else if (cfg.optedIn) log(`host tools requested but DISABLED: no valid TIO_HOST_ROOTS (${cfg.invalidRoots.map((r) => `${r.path}: ${r.error}`).join('; ') || 'none configured'})`);
+    for (const r of cfg.invalidRoots) if (cfg.enabled) log(`host root ignored (${r.path}: ${r.error})`);
+  }
+
+  /** Fresh each register: a root created after start is picked up within a minute. */
+  config() {
+    return parseHostToolsEnv(this.env, { scoped: this.scoped });
+  }
+
+  advertisement() {
+    const cfg = this.config();
+    return {
+      capabilities: cfg.enabled ? ['sessions', 'host-tools'] : ['sessions'],
+      ...(cfg.enabled ? { hostRoots: cfg.roots } : {}),
+    };
+  }
+
+  /** Base folder for relative paths: frame.root (validated) or the first root. */
+  baseFor(cfg, frame) {
+    if (frame.root === undefined || frame.root === null) return cfg.roots[0];
+    const { path } = resolveInsideRoots(cfg.roots, frame.root, cfg.roots[0]);
+    return path;
+  }
+
+  async handle(frame, send) {
+    const started = Date.now();
+    const id = frame.id ?? null;
+    const tool = frame.type;
+    const done = (fields) => {
+      const result = { type: 'host-tool-result', id, tool, ok: true, durationMs: Date.now() - started, ...fields };
+      send(result);
+      return result;
+    };
+    try {
+      let cfg = this.config();
+      if (cfg.enabled && Array.isArray(frame.roots) && frame.roots.length) {
+        // H2: enforce binding grant, intersected with advertised roots.
+        const eff = frame.roots.map(r => resolveInsideRoots(cfg.roots, r, cfg.roots[0]).path);
+        cfg = { ...cfg, roots: eff };
+      }
+      if (!cfg.enabled) throw new HostToolError('host-tools-disabled', 'host tools are not enabled on this host (TIO_HOST_TOOLS/TIO_HOST_ROOTS)');
+      let fields;
+      if (tool === 'host_read_file') fields = this.readFile(cfg, frame);
+      else if (tool === 'host_write_file') fields = this.writeFile(cfg, frame);
+      else if (tool === 'host_run_command') fields = await this.runCommand(cfg, frame);
+      else if (tool === 'host_kill') fields = this.kill(frame);
+      else throw new HostToolError('invalid-frame', `unknown host tool: ${tool}`);
+      log(`host tool ${tool} id=${JSON.stringify(id)} ok in ${Date.now() - started}ms`);
+      return done(fields);
+    } catch (err) {
+      const code = err instanceof HostToolError ? err.code : 'host-tool-failed';
+      log(`host tool ${tool} id=${JSON.stringify(id)} refused/failed (${code}: ${err.message})`);
+      const result = { type: 'host-tool-result', id, tool, ok: false, durationMs: Date.now() - started, error: { code, message: String(err?.message ?? err) } };
+      send(result);
+      return result;
+    }
+  }
+
+  readFile(cfg, frame) {
+    const { path } = resolveInsideRoots(cfg.roots, frame.path, this.baseFor(cfg, frame));
+    let st;
+    try {
+      st = statSync(path);
+    } catch {
+      throw new HostToolError('not-found', `no such file: ${frame.path}`);
+    }
+    if (!st.isFile()) throw new HostToolError('not-a-file', `not a regular file: ${frame.path}`);
+    const encoding = frame.encoding === 'base64' ? 'base64' : 'utf8';
+    const maxBytes = clampInt(frame.maxBytes, HOST_READ_DEFAULT_BYTES, 1024, HOST_READ_MAX_BYTES);
+    const cap = new HeadTailCapture(maxBytes);
+    const fd = openSync(path, 'r');
+    try {
+      if (st.size <= maxBytes) {
+        const buf = Buffer.alloc(st.size);
+        readSync(fd, buf, 0, st.size, 0);
+        cap.push(buf);
+      } else {
+        const half = Math.floor(maxBytes / 2);
+        const head = Buffer.alloc(half);
+        readSync(fd, head, 0, half, 0);
+        const tail = Buffer.alloc(half);
+        readSync(fd, tail, 0, half, st.size - half);
+        cap.push(head);
+        cap.total = st.size; // true total; push() counted only what we read
+        cap.tail = tail;
+      }
+    } finally {
+      closeSync(fd);
+    }
+    const bytes = cap.buffer();
+    return {
+      path,
+      encoding,
+      content: encoding === 'base64' ? bytes.toString('base64') : bytes.toString('utf8'),
+      truncated: cap.truncated,
+      totalBytes: st.size,
+      returnedBytes: bytes.length,
+    };
+  }
+
+  writeFile(cfg, frame) {
+    if (typeof frame.content !== 'string') throw new HostToolError('invalid-frame', 'content must be a string');
+    const encoding = frame.encoding === 'base64' ? 'base64' : 'utf8';
+    const data = Buffer.from(frame.content, encoding);
+    if (data.length > HOST_WRITE_MAX_BYTES) throw new HostToolError('too-large', `content is ${data.length} bytes; cap is ${HOST_WRITE_MAX_BYTES}`);
+    const { path } = resolveInsideRoots(cfg.roots, frame.path, this.baseFor(cfg, frame));
+    if (cfg.roots.includes(path)) throw new HostToolError('invalid-frame', 'refusing to write over a host root');
+    let existing = null;
+    try {
+      existing = statSync(path);
+    } catch {
+      existing = null;
+    }
+    if (existing && !existing.isFile()) throw new HostToolError('not-a-file', `not a regular file: ${frame.path}`);
+    if (frame.createDirs !== false) mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, data, frame.append ? { flag: 'a' } : undefined);
+    return { path, bytesWritten: data.length, created: !existing, appended: !!frame.append };
+  }
+
+  kill(frame) {
+    const targetId = frame.targetId ?? null;
+    const killedIds = [];
+    for (const [runId, entry] of this.running) {
+      if (targetId !== null && runId !== targetId) continue;
+      entry.kill('killed');
+      killedIds.push(runId);
+    }
+    return { killed: killedIds.length > 0, killedIds };
+  }
+
+  /** Revocation/disconnect/shutdown: stop everything in flight, synchronously issued. */
+  killAll(reason = 'killed') {
+    for (const entry of this.running.values()) entry.kill(reason, true);
+  }
+
+  async runCommand(cfg, frame) {
+    const hasCommand = typeof frame.command === 'string' && frame.command.trim();
+    const hasArgv = Array.isArray(frame.argv) && frame.argv.length > 0 && frame.argv.every((a) => typeof a === 'string');
+    if (!!hasCommand === !!hasArgv) throw new HostToolError('invalid-frame', 'provide exactly one of command (shell string) or argv (string array)');
+    const id = frame.id ?? null;
+    if (id !== null && this.running.has(id)) throw new HostToolError('duplicate-id', `a host command with id ${JSON.stringify(id)} is already running`);
+    if (this.running.size >= HOST_RUN_MAX_CONCURRENT) throw new HostToolError('too-many-commands', `already running ${HOST_RUN_MAX_CONCURRENT} host commands`);
+    const base = this.baseFor(cfg, frame);
+    const { path: cwd } = resolveInsideRoots(cfg.roots, frame.cwd ?? base, base);
+    let cwdStat;
+    try {
+      cwdStat = statSync(cwd);
+    } catch {
+      throw new HostToolError('not-found', `cwd does not exist: ${frame.cwd ?? cwd}`);
+    }
+    if (!cwdStat.isDirectory()) throw new HostToolError('not-a-directory', `cwd is not a directory: ${frame.cwd ?? cwd}`);
+    validateHostCommand(frame, cfg.roots);
+    const timeoutMs = clampInt(frame.timeoutMs, HOST_RUN_DEFAULT_TIMEOUT_MS, HOST_RUN_MIN_TIMEOUT_MS, HOST_RUN_MAX_TIMEOUT_MS);
+    const stdinData = typeof frame.stdin === 'string' ? frame.stdin : null;
+    if (stdinData !== null && Buffer.byteLength(stdinData) > HOST_STDIN_MAX_BYTES) {
+      throw new HostToolError('too-large', `stdin exceeds ${HOST_STDIN_MAX_BYTES} bytes`);
+    }
+    const env = stripHostEnv(this.env, frame.env && typeof frame.env === 'object' ? frame.env : {});
+    log(`host run id=${JSON.stringify(id)} cwd=${cwd} timeout=${timeoutMs}ms: ${String(hasCommand ? frame.command : frame.argv.join(' ')).slice(0, 200)}`);
+    return new Promise((resolvePromise, rejectPromise) => {
+      const stdout = new HeadTailCapture();
+      const stderr = new HeadTailCapture();
+      const combined = new HeadTailCapture();
+      let proc;
+      try {
+        proc = hasCommand
+          ? process.platform === 'win32'
+            ? spawn(frame.command, { cwd, env, shell: true, detached: false })
+            : spawn('/bin/sh', ['-c', frame.command], { cwd, env, detached: true })
+          : spawn(frame.argv[0], frame.argv.slice(1), { cwd, env, detached: process.platform !== 'win32' });
+      } catch (err) {
+        rejectPromise(new HostToolError('spawn-failed', err.message));
+        return;
+      }
+      let settled = false;
+      let timedOut = false;
+      let killed = false;
+      let killReason = null;
+      let graceTimer = null;
+      const entry = {
+        proc,
+        kill: (reason, force = false) => {
+          if (settled) return;
+          killed = true;
+          killReason = reason;
+          killTree(proc, force);
+          if (!force && !graceTimer) {
+            graceTimer = setTimeout(() => killTree(proc, true), HOST_KILL_GRACE_MS);
+            graceTimer.unref?.();
+          }
+        },
+      };
+      if (id !== null) this.running.set(id, entry);
+      const timer = setTimeout(() => {
+        timedOut = true;
+        entry.kill('timeout');
+      }, timeoutMs);
+      timer.unref?.();
+      proc.stdout?.on('data', (d) => { stdout.push(d); combined.push(d); });
+      proc.stderr?.on('data', (d) => { stderr.push(d); combined.push(d); });
+      proc.on('error', (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (graceTimer) clearTimeout(graceTimer);
+        if (id !== null) this.running.delete(id);
+        rejectPromise(new HostToolError('spawn-failed', err.message));
+      });
+      proc.on('close', (exitCode, signal) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (graceTimer) clearTimeout(graceTimer);
+        if (id !== null) this.running.delete(id);
+        resolvePromise({
+          cwd,
+          exitCode: exitCode ?? null,
+          signal: signal ?? null,
+          timedOut,
+          killed: killed && !timedOut,
+          ...(killReason && killReason !== 'timeout' ? { killReason } : {}),
+          timeoutMs,
+          stdout: stdout.text(),
+          stderr: stderr.text(),
+          output: combined.text(),
+          truncated: combined.truncated,
+          stdoutTruncated: stdout.truncated,
+          stderrTruncated: stderr.truncated,
+          stdoutTotalBytes: stdout.total,
+          stderrTotalBytes: stderr.total,
+        });
+      });
+      try {
+        if (stdinData !== null) proc.stdin?.write(stdinData);
+        proc.stdin?.end();
+      } catch {
+        // Child already gone; close/error settles the promise.
+      }
+    });
+  }
 }
 
 /** Minimal ACP client over the adapter's stdio (newline-delimited JSON-RPC). */
@@ -804,6 +1284,7 @@ function serve() {
   }
 
   const sessions = new Map(); // registry id -> AcpSession
+  const hostTools = new HostTools({ scoped }); // default OFF unless TIO_HOST_TOOLS/TIO_HOST_ROOTS opt in
   let ws;
   let backoff = 1000;
   let stopped = false;
@@ -955,6 +1436,14 @@ function serve() {
         s?.answerApproval(frame.requestId, frame.optionId);
         return;
       }
+      case 'host_read_file':
+      case 'host_write_file':
+      case 'host_run_command':
+      case 'host_kill':
+        // handle() never throws: refusal/failure is a host-tool-result with
+        // ok:false, so the Hub never waits on a frame we rejected.
+        await hostTools.handle(frame, send);
+        return;
       default:
         return;
     }
@@ -975,6 +1464,10 @@ function serve() {
     // re-register + scoped-list change), so a settings change is picked up
     // within a minute. Null when unknown — the Hub treats it as such.
     modelBaseUrl: readModelBaseUrl(),
+    // 0.2.6 host tools: capabilities always advertised ('sessions', plus
+    // 'host-tools' only when opted in with valid roots, which are then
+    // listed in hostRoots). Recomputed per register like modelBaseUrl.
+    ...hostTools.advertisement(),
     projects: scoped ? projectsForShares(scanProjects(), shares) : scanProjects(),
     ...(scoped ? { scoped: true } : {}),
   });
@@ -1008,6 +1501,9 @@ function serve() {
     sock.addEventListener('error', () => log('socket error (wrong URL or key? the Hub answers 401/403 before the upgrade)'));
     sock.addEventListener('close', () => {
       if (stopped || sock !== ws) return; // abandoned by the watchdog: a fresh socket already serves
+      // No Hub connection = nobody to receive/audit a host command's result:
+      // in-flight host commands die with the socket (revocation semantics).
+      hostTools.killAll('hub-disconnected');
       log(`disconnected; retrying in ${Math.round(backoff / 1000)}s`);
       // Deliberately ref'd: an unref'd retry let the process exit before the
       // timer fired, so a Hub redeploy silently killed the bridge (0.2.0).
@@ -1042,6 +1538,7 @@ function serve() {
     if (stopped || ws?.readyState !== WebSocket.OPEN || lastAck === null) return;
     if (Date.now() - lastAck > 75_000) {
       log('no heartbeat ack from the Hub for 75s — reconnecting');
+      hostTools.killAll('hub-disconnected');
       lastAck = null;
       const dead = ws;
       ws = undefined; // abandon: the stale socket's late 'close' must not reconnect twice
@@ -1084,6 +1581,7 @@ function serve() {
       if (shares.length === 0) {
         log('scoped mode: the share list is empty — shutting down');
         stopped = true;
+        hostTools.killAll('bridge-stopped');
         for (const s of sessions.values()) s.killNow();
         try {
           ws?.close(1000, 'no shared sessions');
@@ -1104,6 +1602,7 @@ function serve() {
 
   process.on('SIGINT', () => {
     stopped = true;
+    hostTools.killAll('bridge-stopped');
     // Issue every tree kill synchronously BEFORE exiting: a deferred kill scheduled
     // with setTimeout would never run once process.exit lands, orphaning adapters.
     for (const s of sessions.values()) s.killNow();
@@ -1113,8 +1612,20 @@ function serve() {
   connect();
 }
 
-const cmd = process.argv[2] ?? 'serve';
-if (cmd === 'login') {
+// CLI dispatch only when run directly (realpath-compared so the npm bin
+// symlink still counts): importing this file — e.g. the host-tools test
+// harness — must not start serve() as a side effect.
+const isMainModule = (() => {
+  try {
+    return !!process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return true;
+  }
+})();
+const cmd = isMainModule ? (process.argv[2] ?? 'serve') : null;
+if (cmd === null) {
+  // imported as a library: exports only
+} else if (cmd === 'login') {
   await login();
 } else if (cmd === 'version') {
   console.log(VERSION);
