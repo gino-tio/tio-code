@@ -531,6 +531,25 @@ const clampInt = (v, fallback, min, max) => {
   return Number.isFinite(n) ? Math.min(max, Math.max(min, Math.round(n))) : fallback;
 };
 
+
+/** H1: a verbatim shell can read outside roots (cat /etc/passwd, ../secret).
+ * Reject shell operators/substitution, paths outside effective roots, ..,
+ * home refs, inline interpreters and env dumpers before spawn. */
+export function validateHostCommand(frame, roots) {
+  const deny = (m) => { throw new HostToolError('command-refused', m); };
+  const text = typeof frame.command === 'string' ? frame.command : (frame.argv ?? []).join(' ');
+  if (/[;|<>`\n\r]/.test(text) || text.includes('$(') || text.includes('${') || /(^|\s)&(&|\s|$)/.test(text)) deny('shell operators/substitution are not allowed in host commands');
+  const tokens = text.match(/"[^"]*"|'[^']*'|\S+/g)?.map(t=>t.replace(/^['"]|['"]$/g,'')) ?? [];
+  const prog = (tokens[0] ?? '').split(/[\\/]/).pop().toLowerCase();
+  if (['env','printenv','set','export','sudo','su','sh','bash','zsh','fish','cmd','powershell','pwsh'].includes(prog)) deny(`command not allowed: ${prog}`);
+  if (['python','python3','node','ruby','perl','php'].includes(prog) && tokens.some(t=>['-c','-e','--eval'].includes(t))) deny('inline interpreter code is not allowed');
+  for (const t of tokens.slice(1)) {
+    if (t === '~' || t.startsWith('~/') || t.split(/[\\/]/).includes('..')) deny(`path outside roots: ${t}`);
+    const m = t.match(/(\/[A-Za-z0-9._~+\/-]+)/);
+    if (m && !roots.some(r => m[1] === r || m[1].startsWith(r.endsWith('/') ? r : r + '/'))) deny(`absolute path outside roots: ${m[1]}`);
+  }
+}
+
 export class HostTools {
   constructor({ env = process.env, scoped = false } = {}) {
     this.env = env;
@@ -573,7 +592,12 @@ export class HostTools {
       return result;
     };
     try {
-      const cfg = this.config();
+      let cfg = this.config();
+      if (cfg.enabled && Array.isArray(frame.roots) && frame.roots.length) {
+        // H2: enforce binding grant, intersected with advertised roots.
+        const eff = frame.roots.map(r => resolveInsideRoots(cfg.roots, r, cfg.roots[0]).path);
+        cfg = { ...cfg, roots: eff };
+      }
       if (!cfg.enabled) throw new HostToolError('host-tools-disabled', 'host tools are not enabled on this host (TIO_HOST_TOOLS/TIO_HOST_ROOTS)');
       let fields;
       if (tool === 'host_read_file') fields = this.readFile(cfg, frame);
@@ -685,6 +709,7 @@ export class HostTools {
       throw new HostToolError('not-found', `cwd does not exist: ${frame.cwd ?? cwd}`);
     }
     if (!cwdStat.isDirectory()) throw new HostToolError('not-a-directory', `cwd is not a directory: ${frame.cwd ?? cwd}`);
+    validateHostCommand(frame, cfg.roots);
     const timeoutMs = clampInt(frame.timeoutMs, HOST_RUN_DEFAULT_TIMEOUT_MS, HOST_RUN_MIN_TIMEOUT_MS, HOST_RUN_MAX_TIMEOUT_MS);
     const stdinData = typeof frame.stdin === 'string' ? frame.stdin : null;
     if (stdinData !== null && Buffer.byteLength(stdinData) > HOST_STDIN_MAX_BYTES) {
