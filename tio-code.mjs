@@ -460,37 +460,28 @@ export function resolveInsideRoots(roots, requested, base) {
   }
 }
 
-// Bridge-owned secrets never reach a host-tool child. Proxy variables are
-// kept (commands may need the proxy to reach the network) but any embedded
-// credentials are stripped from the URL; an unparseable value containing
-// credentials is dropped entirely.
-const HOST_ENV_STRIP_EXACT = new Set([
-  'HUB_KEY', 'HUB_KEY_FILE', 'HUB_APP', 'HUB_URL',
-  'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN',
+// Host-tool children get an ALLOWLIST environment only: no bridge, cloud,
+// GitHub, npm or other credentials can leak via `env`. Proxy variables are
+// kept with embedded credentials stripped.
+const HOST_ENV_ALLOW = new Set([
+  'PATH','HOME','USER','LOGNAME','SHELL','LANG','TERM','TMPDIR','TEMP','TMP','TZ',
+  'SystemRoot','WINDIR','ComSpec','PATHEXT','USERPROFILE','APPDATA','LOCALAPPDATA',
+  'NUMBER_OF_PROCESSORS','PROCESSOR_ARCHITECTURE','OS',
 ]);
-const HOST_ENV_PROXY_KEYS = new Set(['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'FTP_PROXY', 'http_proxy', 'https_proxy', 'all_proxy', 'ftp_proxy']);
+const HOST_ENV_PROXY_KEYS = new Set(['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'FTP_PROXY', 'http_proxy', 'https_proxy', 'all_proxy', 'ftp_proxy','NO_PROXY','no_proxy']);
 
 export function stripHostEnv(env = {}, extra = {}) {
   const out = {};
   const put = (k, v) => {
     if (typeof v !== 'string') return;
-    if (HOST_ENV_STRIP_EXACT.has(k) || k.startsWith('TIO_HOST_') || k.startsWith('TIO_CODE_')) return;
     if (HOST_ENV_PROXY_KEYS.has(k)) {
-      try {
-        const u = new URL(v);
-        u.username = '';
-        u.password = '';
-        out[k] = u.toString();
-      } catch {
-        if (!v.includes('@')) out[k] = v; // bare host:port, no credentials to strip
-      }
+      try { const u = new URL(v); u.username=''; u.password=''; out[k]=u.toString(); }
+      catch { if (!v.includes('@')) out[k]=v; }
       return;
     }
-    out[k] = v;
+    if (HOST_ENV_ALLOW.has(k) || k.startsWith('LC_')) out[k]=v;
   };
   for (const [k, v] of Object.entries(env)) put(k, v);
-  // Frame-supplied overrides go through the same filter: a frame can never
-  // re-introduce a stripped secret or credentialed proxy.
   for (const [k, v] of Object.entries(extra ?? {})) put(k, v);
   return out;
 }
